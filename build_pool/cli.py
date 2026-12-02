@@ -45,14 +45,16 @@ def cmd_walk(path: str) -> int:
     state = store.seed_sample()
     print("初始完成顺序：")
     print(_fmt_order(state["order"]))
-    steps = list(state["order"] or [])
-    for step in steps:
-        if step["need_slots"] or step["need_licenses"]:
-            store.acquire(step["id"], step["need_slots"], step["need_licenses"])
-        state = store.finish(step["id"])
+    epoch = state["epoch"]
+    build_ids = [b["id"] for b in state["builds"] if b["status"] == "running"]
+    state, report = store.walk_order(epoch, build_ids)
+    for c in report["completed"]:
         print(
-            f"完工 {step['name']} -> 占用 {state['used']} 安全={state['safe']}"
+            f"完工 {c['name']}：补领 {(c['topped_up_slots'], c['topped_up_licenses'])}，"
+            f"归还 {(c['returned_slots'], c['returned_licenses'])}"
         )
+    for s in report["skipped"]:
+        print(f"跳过 {s['name']}：{s['reason']}")
     running = [b for b in state["builds"] if b["status"] == "running"]
     print(f"剩余在跑 {len(running)} 个；占用 {state['used']}")
     return 0 if not running and state["used"] == {"slots": 0, "licenses": 0} else 1

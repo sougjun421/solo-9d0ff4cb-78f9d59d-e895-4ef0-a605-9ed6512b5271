@@ -121,6 +121,84 @@ def test_healthz(client):
     assert json_state(client.get("/healthz")) == {"ok": True}
 
 
+def test_walk_endpoint_finishes_listed_builds_atomically(client):
+    state = json_state(client.get("/api/state"))["state"]
+    epoch = state["epoch"]
+    ids = [b["id"] for b in state["builds"] if b["status"] == "running"]
+    response = client.post("/api/walk", json={"epoch": epoch, "build_ids": ids})
+    assert response.status_code == 200
+    body = json_state(response)
+    assert body["ok"] is True
+    assert [c["id"] for c in body["walk"]["completed"]] == ids
+    assert body["walk"]["aborted"] is False
+    assert body["state"]["used"] == {"slots": 0, "licenses": 0}
+    assert all(b["status"] == "finished" for b in body["state"]["builds"])
+
+
+def test_walk_recomputes_needs_after_another_tab_acquires(client):
+    state = json_state(client.get("/api/state"))["state"]
+    epoch = state["epoch"]
+    ids = [b["id"] for b in state["builds"] if b["status"] == "running"]
+    # Simulate the other tab acquiring one slot + one licence on build #1
+    # after the page rendered its (now stale) residual needs.
+    client.post("/api/builds/1/acquire", json={"slots": 1, "licenses": 1})
+    response = client.post("/api/walk", json={"epoch": epoch, "build_ids": ids})
+    assert response.status_code == 200
+    body = json_state(response)
+    first = next(c for c in body["walk"]["completed"] if c["id"] == 1)
+    assert first["topped_up_slots"] == 1 and first["topped_up_licenses"] == 1
+    assert body["state"]["used"] == {"slots": 0, "licenses": 0}
+
+
+def test_walk_rejects_stale_epoch_after_reset_and_changes_nothing(client):
+    state = json_state(client.get("/api/state"))["state"]
+    stale_epoch = state["epoch"]
+    ids = [b["id"] for b in state["builds"] if b["status"] == "running"]
+    reset_body = json_state(client.post("/api/demo/reset", json={}))
+    assert reset_body["state"]["epoch"] == stale_epoch + 1
+    before = json_state(client.get("/api/state"))["state"]
+
+    response = client.post(
+        "/api/walk", json={"epoch": stale_epoch, "build_ids": ids}
+    )
+    assert response.status_code == 409
+    body = json_state(response)
+    assert body["ok"] is False
+    assert "版本" in body["error"]
+    after = json_state(client.get("/api/state"))["state"]
+    assert after["builds"] == before["builds"]
+    assert after["epoch"] == before["epoch"]
+    assert after["used"] == before["used"]
+
+
+def test_walk_rejects_malformed_payloads(client):
+    state = json_state(client.get("/api/state"))["state"]
+    for payload in (
+        {"epoch": state["epoch"], "build_ids": []},
+        {"epoch": state["epoch"], "build_ids": "1,2"},
+        {"epoch": "x", "build_ids": [1]},
+        {"epoch": state["epoch"], "build_ids": [1, "1"]},
+        {"build_ids": [1]},
+    ):
+        response = client.post("/api/walk", json=payload)
+        assert response.status_code == 409
+        assert json_state(response)["ok"] is False
+
+
+def test_walk_reports_skipped_build_finished_elsewhere(client):
+    state = json_state(client.get("/api/state"))["state"]
+    epoch = state["epoch"]
+    ids = [b["id"] for b in state["builds"] if b["status"] == "running"]
+    client.post("/api/builds/2/finish", json={})
+    response = client.post("/api/walk", json={"epoch": epoch, "build_ids": ids})
+    assert response.status_code == 200
+    body = json_state(response)
+    assert [c["id"] for c in body["walk"]["completed"]] == [1, 3]
+    assert len(body["walk"]["skipped"]) == 1
+    assert body["walk"]["skipped"][0]["id"] == 2
+    assert body["state"]["used"] == {"slots": 0, "licenses": 0}
+
+
 # ---------------------------------------------------------------- concurrency
 
 

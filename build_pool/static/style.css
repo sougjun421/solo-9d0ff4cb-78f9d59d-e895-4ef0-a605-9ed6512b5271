@@ -137,6 +137,22 @@ td .pill { display: inline-block; padding: 2px 9px; border-radius: 20px; font-si
 .table-actions { display: flex; align-items: center; gap: 14px; margin-top: 14px; flex-wrap: wrap; }
 .hint.inline { margin: 0; }
 
+.walk-result {
+  margin-top: 14px; padding: 14px 16px; border-radius: 10px; font-size: 14px;
+  border: 1px solid var(--line); background: var(--panel-2);
+}
+.walk-result.ok { border-color: rgba(53,196,138,.45); background: rgba(53,196,138,.07); }
+.walk-result.err { border-color: rgba(239,91,91,.5); background: rgba(239,91,91,.08); }
+.walk-result .walk-head { font-weight: 600; margin-bottom: 8px; }
+.walk-result.ok .walk-head { color: var(--good); }
+.walk-result.err .walk-head { color: #ff8f8f; }
+.walk-list { list-style: none; margin: 0; padding: 0; }
+.walk-list li {
+  padding: 8px 10px; border: 1px solid var(--line); border-radius: 8px;
+  margin-bottom: 6px; background: rgba(16,21,29,.6);
+}
+.walk-skip { color: var(--warn); margin-top: 8px; font-size: 13px; }
+
 .order { list-style: none; counter-reset: step; margin: 0; padding: 0; }
 .order li {
   display: grid; grid-template-columns: 34px 1fr auto; gap: 12px; align-items: center;

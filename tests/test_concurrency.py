@@ -55,7 +55,9 @@ def test_random_sequences_never_break_safety(tmp_path):
     for _ in range(400):
         state = store.snapshot()
         running = [b for b in state["builds"] if b["status"] == "running"]
-        op = rng.choice(["start", "acquire", "shrink", "finish", "finish", "reset"])
+        op = rng.choice(
+            ["start", "acquire", "shrink", "finish", "finish", "reset", "walk", "walk"]
+        )
         try:
             if op == "start":
                 store.start_build(
@@ -74,6 +76,12 @@ def test_random_sequences_never_break_safety(tmp_path):
                 store.finish(rng.choice(running)["id"])
             elif op == "reset":
                 store.seed_sample()
+            elif op == "walk" and running:
+                ids = [b["id"] for b in running]
+                new_state, report = store.walk_order(state["epoch"], ids)
+                assert report["aborted"] is False
+                assert [c["id"] for c in report["completed"]] == ids
+                assert new_state["used"] == {"slots": 0, "licenses": 0}
         except PoolError:
             pass
         check_invariants(store)

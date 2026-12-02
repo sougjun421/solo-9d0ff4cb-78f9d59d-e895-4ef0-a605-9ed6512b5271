@@ -54,7 +54,8 @@ class Store:
                 CREATE TABLE IF NOT EXISTS pool (
                     id INTEGER PRIMARY KEY CHECK (id = 1),
                     slots INTEGER NOT NULL CHECK (slots >= 0),
-                    licenses INTEGER NOT NULL CHECK (licenses >= 0)
+                    licenses INTEGER NOT NULL CHECK (licenses >= 0),
+                    epoch INTEGER NOT NULL DEFAULT 1
                 );
                 CREATE TABLE IF NOT EXISTS builds (
                     id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -77,10 +78,14 @@ class Store:
                 );
                 """
             )
+            # Migration for databases created before the walk epoch existed.
+            cols = {r["name"] for r in conn.execute("PRAGMA table_info(pool)")}
+            if "epoch" not in cols:
+                conn.execute("ALTER TABLE pool ADD COLUMN epoch INTEGER NOT NULL DEFAULT 1")
             row = conn.execute("SELECT COUNT(*) AS n FROM pool").fetchone()
             if row["n"] == 0:
                 conn.execute(
-                    "INSERT INTO pool (id, slots, licenses) VALUES (1, ?, ?)",
+                    "INSERT INTO pool (id, slots, licenses, epoch) VALUES (1, ?, ?, 1)",
                     (DEFAULT_CAPACITY.slots, DEFAULT_CAPACITY.licenses),
                 )
 
@@ -115,6 +120,11 @@ class Store:
     def _capacity(conn: sqlite3.Connection) -> Capacity:
         row = conn.execute("SELECT slots, licenses FROM pool WHERE id = 1").fetchone()
         return Capacity(slots=row["slots"], licenses=row["licenses"])
+
+    @staticmethod
+    def _epoch(conn: sqlite3.Connection) -> int:
+        row = conn.execute("SELECT epoch FROM pool WHERE id = 1").fetchone()
+        return int(row["epoch"])
 
     @staticmethod
     def _builds(
@@ -172,6 +182,7 @@ class Store:
     def snapshot(self) -> dict:
         with self._connect() as conn:
             capacity = self._capacity(conn)
+            epoch = self._epoch(conn)
             active = self._builds(conn)
             rows = conn.execute(
                 "SELECT id, name, peak_slots, peak_licenses, alloc_slots, "
@@ -181,6 +192,7 @@ class Store:
             used_slots, used_licenses = self._used(conn)
             history = self._history(conn)
         return {
+            "epoch": epoch,
             "capacity": {"slots": capacity.slots, "licenses": capacity.licenses},
             "used": {"slots": used_slots, "licenses": used_licenses},
             "free": {
@@ -464,6 +476,173 @@ class Store:
             raise self._prefixed(label, exc) from exc
         return self.snapshot()
 
+    def walk_order(
+        self, epoch: int, build_ids: list[int]
+    ) -> tuple[dict, dict]:
+        """Atomically top up and finish exactly the builds captured at click.
+
+        The browser snapshot at click time supplies the pool ``epoch`` and the
+        ordered ids of the *running* builds listed on that page.  Everything is
+        re-validated inside one ``BEGIN IMMEDIATE`` transaction against the
+        *actual* holdings in the database:
+
+        * a sample reload bumps the epoch, so a stale walk is refused before
+          any write and the freshly loaded sample is left untouched;
+        * remaining needs are recomputed from current allocations, never from
+          the client's stale figures, and re-checked against the real free
+          capacity using the same safety rules as every other mutation;
+        * each build's top-up to peak and its finish are a single atomic
+          UPDATE — if the write fails the whole transaction rolls back and
+          every build keeps its original holdings;
+        * builds the caller asked for that are no longer running (e.g. finished
+          from another tab) are reported as skipped rather than touched.
+
+        Returns ``(snapshot, walk_report)``.
+        """
+        label = "按顺序一键走完"
+        if not isinstance(build_ids, list) or not build_ids:
+            raise PoolError("本次演练没有可处理的在跑构建")
+        if any(not isinstance(i, int) or isinstance(i, bool) for i in build_ids):
+            raise PoolError("构建 id 必须是整数列表")
+        if len(set(build_ids)) != len(build_ids):
+            raise PoolError("构建 id 不能重复")
+        if not isinstance(epoch, int) or isinstance(epoch, bool):
+            raise PoolError("演练版本号 epoch 必须是整数")
+
+        try:
+            with self._guard(kind="walk", action=label) as conn:
+                current_epoch = self._epoch(conn)
+                if current_epoch != epoch:
+                    raise PoolError(
+                        f"演练所依据的样例已被重载（点击时版本 {epoch}，"
+                        f"当前版本 {current_epoch}），本次演练中止；"
+                        f"新样例保持原样，未做任何改动。"
+                    )
+
+                rows = {
+                    r["id"]: r
+                    for r in conn.execute(
+                        "SELECT id, name, peak_slots, peak_licenses, "
+                        "alloc_slots, alloc_licenses, status "
+                        "FROM builds WHERE id IN (%s)"
+                        % ",".join("?" * len(build_ids)),
+                        build_ids,
+                    ).fetchall()
+                }
+                missing = [i for i in build_ids if i not in rows]
+                if missing:
+                    raise PoolError(
+                        f"构建 {', '.join(map(str, missing))} 已不存在，本次演练中止；"
+                        f"容量和占用保持不变。"
+                    )
+
+                targets: list[sqlite3.Row] = []
+                skipped: list[dict] = []
+                for build_id in build_ids:
+                    row = rows[build_id]
+                    if row["status"] != "running":
+                        skipped.append(
+                            {"id": build_id, "name": row["name"],
+                             "reason": "演练开始时该构建已不在在跑列表中，跳过且不改动"}
+                        )
+                        continue
+                    targets.append(row)
+
+                capacity = self._capacity(conn)
+                active = self._builds(conn)
+                order = find_completion_order(capacity, active)
+                if order is None:
+                    raise self._unsafe_error(capacity, active)
+                order_index = {step["id"]: step for step in order}
+                for row in targets:
+                    if row["id"] not in order_index:
+                        raise self._unsafe_error(capacity, active)
+
+                # Re-derive needs from *actual* holdings and simulate the walk,
+                # so concurrent allocations from other tabs can never make the
+                # server apply stale quantities.
+                by_id = {b.id: b for b in active}
+                used_slots, used_licenses = self._used(conn)
+                free_slots = capacity.slots - used_slots
+                free_licenses = capacity.licenses - used_licenses
+                completed: list[dict] = []
+                plan: list[tuple[sqlite3.Row, int, int]] = []
+                for row in targets:
+                    build = by_id[row["id"]]
+                    need_slots = build.need_slots
+                    need_licenses = build.need_licenses
+                    if need_slots < 0 or need_licenses < 0:
+                        raise PoolError(
+                            f"{row['name']} 当前占用已超过峰值，数据异常，演练中止；"
+                            f"容量和占用保持不变。"
+                        )
+                    if need_slots > free_slots or need_licenses > free_licenses:
+                        raise PoolError(
+                            f"按当前实际占用，{row['name']} 还需 {need_slots} 槽 / "
+                            f"{need_licenses} 许可证才能领足峰值，实际只剩 "
+                            f"{free_slots} / {free_licenses}，本次演练中止；"
+                            f"容量和占用保持不变。"
+                        )
+                    plan.append((row, need_slots, need_licenses))
+                    # Take the residual need, then finish: the build returns
+                    # its full peak (current holding + what it just took).
+                    free_slots += build.alloc_slots - need_slots
+                    free_licenses += build.alloc_licenses - need_licenses
+
+                # All checks passed: one atomic write per build (top-up + finish).
+                for row, need_slots, need_licenses in plan:
+                    held_slots = row["alloc_slots"]
+                    held_licenses = row["alloc_licenses"]
+                    cur = conn.execute(
+                        "UPDATE builds SET alloc_slots = 0, alloc_licenses = 0, "
+                        "status = 'finished', finished_at = ? "
+                        "WHERE id = ? AND status = 'running'",
+                        (_now(), row["id"]),
+                    )
+                    if cur.rowcount != 1:
+                        raise PoolError(
+                            f"{row['name']} 在演练写入时已被其他操作改动，"
+                            f"本次演练中止并整体回滚，原占用保持不变。"
+                        )
+                    returned_slots = held_slots + need_slots
+                    returned_licenses = held_licenses + need_licenses
+                    self._record(
+                        conn,
+                        "walk",
+                        f"一键走完：{row['name']} 补领 {need_slots} 槽 / "
+                        f"{need_licenses} 许可证至峰值，随即完工归还 "
+                        f"{returned_slots} 槽 / {returned_licenses} 许可证",
+                        True,
+                        None,
+                    )
+                    completed.append(
+                        {
+                            "id": row["id"],
+                            "name": row["name"],
+                            "topped_up_slots": need_slots,
+                            "topped_up_licenses": need_licenses,
+                            "returned_slots": returned_slots,
+                            "returned_licenses": returned_licenses,
+                        }
+                    )
+
+                self._record(
+                    conn,
+                    "walk",
+                    f"一键走完完成：本次确认完工 {len(completed)} 个构建"
+                    + (f"，跳过 {len(skipped)} 个已不在跑的构建" if skipped else ""),
+                    True,
+                    find_completion_order(capacity, self._builds(conn)),
+                )
+                report = {
+                    "epoch": current_epoch,
+                    "completed": completed,
+                    "skipped": skipped,
+                    "aborted": False,
+                }
+        except PoolError as exc:
+            raise self._prefixed(label, exc) from exc
+        return self.snapshot(), report
 
     # ---------------------------------------------------------------- demo
 
@@ -481,7 +660,7 @@ class Store:
             ).fetchone()["n"]
             if touched:
                 return False
-            self._write_sample(conn)
+            self._write_sample(conn, bump_epoch=False)
         return True
 
     def seed_sample(self) -> dict:
@@ -490,17 +669,28 @@ class Store:
             self._write_sample(conn)
         return self.snapshot()
 
-    def _write_sample(self, conn: sqlite3.Connection) -> None:
+    def _write_sample(
+        self, conn: sqlite3.Connection, *, bump_epoch: bool = True
+    ) -> None:
         conn.execute("DELETE FROM builds")
         conn.execute("DELETE FROM events")
         # Restart build ids at 1 so the demo page is reproducible.
         conn.execute(
             "DELETE FROM sqlite_sequence WHERE name IN ('builds', 'events')"
         )
-        conn.execute(
-            "UPDATE pool SET slots = ?, licenses = ? WHERE id = 1",
-            (DEFAULT_CAPACITY.slots, DEFAULT_CAPACITY.licenses),
-        )
+        if bump_epoch:
+            # An explicit reload starts a new drill generation; the very first
+            # seed on a fresh database keeps epoch = 1.
+            conn.execute(
+                "UPDATE pool SET slots = ?, licenses = ?, epoch = epoch + 1 "
+                "WHERE id = 1",
+                (DEFAULT_CAPACITY.slots, DEFAULT_CAPACITY.licenses),
+            )
+        else:
+            conn.execute(
+                "UPDATE pool SET slots = ?, licenses = ?, epoch = 1 WHERE id = 1",
+                (DEFAULT_CAPACITY.slots, DEFAULT_CAPACITY.licenses),
+            )
         for name, ps, pl, ass, asl in SAMPLE_BUILDS:
             conn.execute(
                 "INSERT INTO builds (name, peak_slots, peak_licenses, "

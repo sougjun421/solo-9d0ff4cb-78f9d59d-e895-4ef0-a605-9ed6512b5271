@@ -8,3 +8,6 @@ instance/
 *.sqlite3-shm
 .venv/
 venv/
+.pylibs/
+node_modules/
+uicheck/

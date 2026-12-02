@@ -101,6 +101,25 @@ def create_app(config: dict[str, Any] | None = None) -> Flask:
         except PoolError as exc:
             return fail(exc)
 
+    @app.post("/api/walk")
+    def walk():
+        """Atomic one-shot completion of the builds listed at click time."""
+        data = _payload()
+        try:
+            epoch = _int_field(data, "epoch")
+            raw_ids = data.get("build_ids")
+            if not isinstance(raw_ids, list) or not raw_ids:
+                raise PoolError("build_ids 必须是非空数组（点击时页面列出的在跑构建）")
+            build_ids: list[int] = []
+            for item in raw_ids:
+                if isinstance(item, bool) or not isinstance(item, int):
+                    raise PoolError("build_ids 中的每个元素都必须是整数")
+                build_ids.append(item)
+            snapshot, report = store.walk_order(epoch, build_ids)
+            return jsonify({"ok": True, "state": snapshot, "walk": report}), 200
+        except PoolError as exc:
+            return fail(exc)
+
     @app.post("/api/shrink")
     def shrink():
         data = _payload()

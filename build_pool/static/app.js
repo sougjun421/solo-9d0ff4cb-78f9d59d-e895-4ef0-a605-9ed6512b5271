@@ -315,40 +315,76 @@ $("#acquire-build").addEventListener("change", () => {
   if (latestState) syncAcquireLimits();
 });
 
-$("#walk-order-btn").addEventListener("click", async () => {
-  if (!latestState || !latestState.order || !latestState.order.length) {
-    return toast("当前没有可行完成顺序可执行", "err");
+/* ------------------------------------------------------- one-shot walk */
+
+function clearWalkResult() {
+  const panel = $("#walk-result");
+  panel.hidden = true;
+  panel.innerHTML = "";
+}
+
+function renderWalkResult(report) {
+  const panel = $("#walk-result");
+  panel.hidden = false;
+  panel.className = "walk-result ok";
+  const completed = report.completed || [];
+  const skipped = report.skipped || [];
+  let html =
+    `<div class="walk-head">✔ 本次演练已确认完工 <b>${completed.length}</b> 个构建` +
+    `（演练版本 epoch=${report.epoch}）：</div><ul class="walk-list">`;
+  completed.forEach((c) => {
+    html +=
+      `<li><b>#${c.id} ${escapeHtml(c.name)}</b>：按实际占用补领 ` +
+      `${c.topped_up_slots} 槽 / ${c.topped_up_licenses} 许可证至峰值，` +
+      `完工归还 ${c.returned_slots} 槽 / ${c.returned_licenses} 许可证</li>`;
+  });
+  html += "</ul>";
+  if (skipped.length) {
+    html += `<div class="walk-skip">另有 ${skipped.length} 个点击时列出的构建已不在跑，已跳过、未改动：` +
+      skipped.map((s) => escapeHtml(`#${s.id} ${s.name}（${s.reason}）`)).join("；") +
+      "</div>";
   }
+  panel.innerHTML = html;
+}
+
+function renderWalkAbort(message) {
+  const panel = $("#walk-result");
+  panel.hidden = false;
+  panel.className = "walk-result err";
+  panel.innerHTML =
+    `<div class="walk-head">✘ 演练已中止，未改动任何容量和占用</div>` +
+    `<div class="walk-skip">原因：${escapeHtml(message)}</div>`;
+}
+
+$("#walk-order-btn").addEventListener("click", async () => {
+  if (!latestState) return toast("状态尚未加载", "err");
+  // Snapshot the builds listed on the page *at click time*; the server
+  // revalidates everything against the real database inside one transaction.
+  const epoch = latestState.epoch;
+  const targetIds = latestState.builds
+    .filter((b) => b.status === "running")
+    .map((b) => b.id);
+  if (!Number.isInteger(epoch)) return toast("页面状态缺少演练版本号，请先刷新", "err");
+  if (!targetIds.length) return toast("当前没有在跑构建可走完", "err");
+  clearWalkResult();
   setBusy(1);
   try {
-    let state = latestState;
-    let steps = state.order.map((s) => ({ ...s }));
-    for (const step of steps) {
-      if (step.need_slots || step.need_licenses) {
-        const r = await api(`/api/builds/${step.id}/acquire`, {
-          method: "POST",
-          body: JSON.stringify({ slots: step.need_slots, licenses: step.need_licenses }),
-        });
-        if (!(r.response.ok && r.body.ok)) {
-          if (r.body.state) render(r.body.state);
-          return toast(r.body.error || "领用失败", "err");
-        }
-        state = r.body.state;
-        render(state);
-      }
-      const f = await api(`/api/builds/${step.id}/finish`, {
-        method: "POST",
-        body: "{}",
-      });
-      if (!(f.response.ok && f.body.ok)) {
-        if (f.body.state) render(f.body.state);
-        return toast(f.body.error || "完工失败", "err");
-      }
-      state = f.body.state;
-      render(state);
+    const { response, body } = await api("/api/walk", {
+      method: "POST",
+      body: JSON.stringify({ epoch, build_ids: targetIds }),
+    });
+    if (response.ok && body.ok) {
+      render(body.state);
+      renderWalkResult(body.walk);
+      const n = (body.walk && body.walk.completed ? body.walk.completed.length : 0);
+      toast(`一键走完完成：本次确认完工 ${n} 个构建，资源已归还。`, "ok");
+    } else {
+      if (body.state) render(body.state);
+      renderWalkAbort(body.error || `请求失败（HTTP ${response.status}）`);
+      toast(body.error || "演练中止", "err");
     }
-    toast("已按顺序走完全部构建，资源全部归还。", "ok");
   } catch (err) {
+    renderWalkAbort("网络错误：" + err.message);
     toast("网络错误：" + err.message, "err");
   } finally {
     setBusy(-1);
@@ -379,6 +415,7 @@ $("#reset-btn").addEventListener("click", async () => {
     });
     if (response.ok && body.ok) {
       render(body.state);
+      clearWalkResult();
       toast("已重载样例。", "ok");
     } else {
       toast(body.error || "重载失败", "err");
